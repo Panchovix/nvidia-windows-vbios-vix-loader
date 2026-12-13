@@ -104,7 +104,10 @@ default `0x12`), was tested with driver 621.01 on an RTX 4090, an RTX 5070 and a
 display): after a Windows restart, Verify confirmed the override on all three, and the edited power limits
 (raised maximums and lowered minimums) applied and held under load. On the A2000, Apple Music opened and ran
 without a driver reset. It has since worked on Turing, Ampere, Ada and Blackwell GPUs, desktops and laptops alike
-(an RTX 2070 Laptop GPU among them), except RTX 40 (Ada) laptop GPUs, where it does not work. Drivers other than
+(an RTX 2070 Laptop GPU among them). RTX 40 (Ada) laptop GPUs need an `ada-relocated-v2` payload from Vix Editor 0.1.52
+or newer, which puts the tables above the 512 KiB limit into the unused FWSEC_DBG firmware slot; one RTX 4070 Laptop GPU
+loaded such a payload through another override tool in GSP firmware mode, and this loader has not loaded one yet,
+in either mode (experimental). Drivers other than
 621.01 are not tested in the default mode yet. If a GPU does not start in the default mode, remove the override in
 Safe Mode (see [If the GPU does not start](#if-the-gpu-does-not-start)) and open an issue; version 0.3.2, which
 turns GSP firmware mode on, stays available.

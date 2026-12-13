@@ -109,7 +109,10 @@ El modo predeterminado del driver, el estado que dejan la 0.4.0 y las más nueva
 confirmó el reemplazo en las tres, y los límites de potencia editados (máximos más altos y mínimos más bajos)
 se aplicaron y se mantuvieron bajo carga. En la A2000, Apple Music se abrió y funcionó sin que el driver se
 reiniciara. Desde entonces funcionó en GPUs Turing, Ampere, Ada y Blackwell, tanto de escritorio como portátiles
-(entre ellas una RTX 2070 Laptop GPU), salvo las RTX 40 (Ada) de portátil, donde no funciona. Los drivers distintos
+(entre ellas una RTX 2070 Laptop GPU). Las RTX 40 (Ada) de portátil necesitan un payload `ada-relocated-v2` de Vix
+Editor 0.1.52 o superior, que pone las tablas que pasan el límite de 512 KiB en el espacio libre del firmware FWSEC_DBG; una
+RTX 4070 Laptop GPU cargó un payload así con otra herramienta de override en modo de firmware GSP, y este loader
+todavía no ha cargado uno, en ninguno de los dos modos (experimental). Los drivers distintos
 de 621.01 todavía no están probados en el modo predeterminado. Si una GPU no arranca en el modo predeterminado,
 quita el reemplazo en Modo seguro (ver [Si la
 GPU no arranca](#si-la-gpu-no-arranca)) y abre un issue; la versión 0.3.2, que activa el modo de firmware GSP,

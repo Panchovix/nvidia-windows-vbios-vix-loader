@@ -37,6 +37,33 @@ pub struct NV_GPU_VBIOS_IMAGE {
 
 const _: () = assert!(size_of::<NV_GPU_VBIOS_IMAGE>() == if cfg!(target_pointer_width = "64") { 16 } else { 12 });
 
+// NV_PHYSICAL_GPUS_V1 from the public NVAPI SDK (R530+, TCC/MCDM supported).
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct PhysicalGpu {
+    handle: *mut c_void,
+    adapter_type: u32,
+    reserved: [u32; 4],
+}
+
+#[repr(C)]
+struct PhysicalGpus {
+    version: u32,
+    data: [PhysicalGpu; MAX_PHYSICAL_GPUS],
+    count: u32,
+    reserved: [u32; 4],
+}
+
+const PHYSICAL_GPUS_VERSION: u32 = size_of::<PhysicalGpus>() as u32 | (1 << 16);
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(size_of::<PhysicalGpu>() == 32);
+    assert!(size_of::<PhysicalGpus>() == 2080);
+    assert!(std::mem::offset_of!(PhysicalGpus, data) == 8);
+    assert!(std::mem::offset_of!(PhysicalGpus, count) == 2056);
+    assert!(PHYSICAL_GPUS_VERSION == 0x0001_0820);
+};
+
 /// An NvAPI function: its name after "NvAPI_", its nvapi_QueryInterface id and its C prototype. Each id has
 /// exactly one prototype here, so an address from the query is always called through the right one.
 trait Function {
@@ -69,8 +96,10 @@ functions! {
     Unload "Unload" 0xD22B_DD7E fn();
     GetErrorMessage "GetErrorMessage" 0x6C2D_048C fn(i32, *mut c_char);
     EnumPhysicalGpus "EnumPhysicalGPUs" 0xE5AC_921F fn(*mut *mut c_void, *mut u32);
+    SysGetPhysicalGpus "SYS_GetPhysicalGPUs" 0xD3B2_4D2D fn(*mut PhysicalGpus);
     GetBusId "GPU_GetBusId" 0x1BE0_B8E5 fn(*mut c_void, *mut u32);
     GetBusSlotId "GPU_GetBusSlotId" 0x2A0A_350F fn(*mut c_void, *mut u32);
+    GetPciIdentifiers "GPU_GetPCIIdentifiers" 0x2DDF_B66E fn(*mut c_void, *mut u32, *mut u32, *mut u32, *mut u32);
     GetVbiosImage "GPU_GetVbiosImage" 0xFC13_EE11 fn(*mut c_void, *mut NV_GPU_VBIOS_IMAGE);
 }
 
@@ -107,7 +136,7 @@ impl Query<'static> {
     }
 }
 
-/// A physical GPU handle from NvAPI_EnumPhysicalGPUs.
+/// A physical GPU handle from NVAPI enumeration.
 #[derive(Clone, Copy, Debug)]
 pub struct GpuHandle(*mut c_void);
 
@@ -193,6 +222,12 @@ impl<'a> NvApi<'a> {
 
     /// The physical GPU handle at PCI location "bb:dd.f": NvAPI gives the bus and the device (slot) number.
     pub fn find(&self, location: Option<&str>) -> Result<GpuHandle> {
+        self.find_with_identity(location, None)
+    }
+
+    /// Keep the standard path unchanged; allow the SYS fallback when the selected adapter was not found
+    /// and its Windows PCI vendor/device identity is available.
+    fn find_with_identity(&self, location: Option<&str>, identity: Option<(u16, u16)>) -> Result<GpuHandle> {
         let Some(location) = location else {
             return Err(Error::new(
                 "the PCI location of this GPU is unknown, so it cannot be found through NvAPI",
@@ -202,7 +237,23 @@ impl<'a> NvApi<'a> {
         let mut handles = [ptr::null_mut::<c_void>(); MAX_PHYSICAL_GPUS];
         let mut count = 0u32;
         // SAFETY: handles has room for NVAPI_MAX_PHYSICAL_GPUS handles and count is a u32, as the function expects.
-        self.call::<EnumPhysicalGpus>(|enumerate| unsafe { enumerate(handles.as_mut_ptr(), &mut count) })?;
+        let mut no_devices = false;
+        let enumeration = self.call::<EnumPhysicalGpus>(|enumerate| {
+            let status = unsafe { enumerate(handles.as_mut_ptr(), &mut count) };
+            no_devices = status == -6; // NVAPI_NVIDIA_DEVICE_NOT_FOUND
+            status
+        });
+        if let Err(error) = enumeration {
+            if no_devices {
+                if let Some((vendor, device_id)) = identity {
+                    return self.find_sys(location, bus, device, vendor, device_id);
+                }
+            }
+            return Err(error);
+        }
+        if count as usize > MAX_PHYSICAL_GPUS {
+            return Err(Error::new("NvAPI_EnumPhysicalGPUs returned an invalid GPU count"));
+        }
         let mut found = Vec::new();
         for &handle in &handles[..(count as usize).min(MAX_PHYSICAL_GPUS)] {
             let (mut bus_id, mut slot_id) = (0u32, 0u32);
@@ -224,6 +275,11 @@ impl<'a> NvApi<'a> {
         if let [&(handle, _, _)] = matches[..] {
             return Ok(GpuHandle(handle));
         }
+        if matches.is_empty() {
+            if let Some((vendor, device_id)) = identity {
+                return self.find_sys(location, bus, device, vendor, device_id);
+            }
+        }
         let listed: Vec<String> = found.iter().map(|(_, b, d)| format!("{b:02x}:{d:02x}")).collect();
         let listed = if listed.is_empty() {
             "none".to_string()
@@ -236,6 +292,77 @@ impl<'a> NvApi<'a> {
         )))
     }
 
+    /// SYS enumeration is a fallback only and must identify exactly one handle by bus/slot and PCI ID.
+    fn find_sys(&self, location: &str, bus: i128, slot: i128, vendor: u16, device: u16) -> Result<GpuHandle> {
+        if !cfg!(target_pointer_width = "64") {
+            return Err(Error::new(
+                "NvAPI_SYS_GetPhysicalGPUs fallback is only supported on x64",
+            ));
+        }
+        // The NVAPI location APIs do not identify a PCI function. Do not select a nonzero/unknown function.
+        if location.len() != 7
+            || !location.is_ascii()
+            || &location[2..3] != ":"
+            || &location[5..] != ".0"
+            || !location.as_bytes()[..2]
+                .iter()
+                .chain(&location.as_bytes()[3..5])
+                .all(u8::is_ascii_hexdigit)
+            || !(0..=255).contains(&bus)
+            || !(0..=31).contains(&slot)
+        {
+            return Err(Error::new("SYS fallback requires a PCI location bb:dd.0"));
+        }
+        let mut list = PhysicalGpus {
+            version: PHYSICAL_GPUS_VERSION,
+            data: [PhysicalGpu {
+                handle: ptr::null_mut(),
+                adapter_type: 0,
+                reserved: [0; 4],
+            }; MAX_PHYSICAL_GPUS],
+            count: 0,
+            reserved: [0; 4],
+        };
+        // SAFETY: the writable NV_PHYSICAL_GPUS_V1 layout and version match the public SDK on x64.
+        self.call::<SysGetPhysicalGpus>(|enumerate| unsafe { enumerate(&mut list) })?;
+        if list.version != PHYSICAL_GPUS_VERSION || list.count as usize > MAX_PHYSICAL_GPUS {
+            return Err(Error::new(
+                "NvAPI_SYS_GetPhysicalGPUs returned an invalid structure version or GPU count",
+            ));
+        }
+        let mut matches = Vec::new();
+        for gpu in &list.data[..list.count as usize] {
+            let handle = gpu.handle;
+            if handle.is_null() {
+                return Err(Error::new("NvAPI_SYS_GetPhysicalGPUs returned a null GPU handle"));
+            }
+            let (mut b, mut s) = (0u32, 0u32);
+            // SAFETY: a handle from SYS enumeration and writable u32 results. Fail closed if a location is unknown.
+            self.call::<GetBusId>(|get| unsafe { get(handle, &mut b) })?;
+            self.call::<GetBusSlotId>(|get| unsafe { get(handle, &mut s) })?;
+            if (i128::from(b), i128::from(s)) == (bus, slot) {
+                matches.push(handle);
+            }
+        }
+        let [handle] = matches[..] else {
+            return Err(Error::new(format!(
+                "NvAPI_SYS_GetPhysicalGPUs does not list exactly one GPU at PCI {location}"
+            )));
+        };
+        let (mut id, mut subsystem, mut revision, mut ext_device) = (0u32, 0u32, 0u32, 0u32);
+        // SAFETY: the unique matching handle and four writable NvU32 outputs, as declared in nvapi.h.
+        self.call::<GetPciIdentifiers>(|get| unsafe {
+            get(handle, &mut id, &mut subsystem, &mut revision, &mut ext_device)
+        })?;
+        let expected = (u32::from(device) << 16) | u32::from(vendor);
+        if id != expected {
+            return Err(Error::new(format!(
+                "NvAPI_SYS_GetPhysicalGPUs PCI identity mismatch at {location}: expected {expected:08x}, got {id:08x}"
+            )));
+        }
+        Ok(GpuHandle(handle))
+    }
+
     /// The VBIOS image the driver is running on this GPU, read into an IMAGE_SIZE buffer.
     pub fn image(&self, handle: GpuHandle) -> Result<Vec<u8>> {
         let mut buffer = vec![0u8; IMAGE_SIZE];
@@ -244,7 +371,7 @@ impl<'a> NvApi<'a> {
             size: IMAGE_SIZE as u32,
             buffer: buffer.as_mut_ptr().cast(),
         };
-        // SAFETY: a handle from NvAPI_EnumPhysicalGPUs and a version 2 request whose buffer has `size` writable
+        // SAFETY: a handle from NVAPI enumeration and a version 2 request whose buffer has `size` writable
         // bytes; the request and the buffer outlive the call.
         self.call::<GetVbiosImage>(|get_image| unsafe { get_image(handle.0, &mut request) })?;
         let size = request.size as usize;
@@ -285,9 +412,25 @@ fn int16(text: &str) -> Result<i128> {
 /// The VBIOS image the driver is running on the GPU at PCI location "bb:dd.f" (`Adapter::location`):
 /// NvAPI_Initialize, the image, then NvAPI_Unload whatever happened (nothing to unload when Initialize fails).
 pub fn read_vbios_image(location: Option<&str>, query: Query<'_>) -> Result<Vec<u8>> {
+    read_with_identity(location, None, query)
+}
+
+/// Read the live image for a Windows adapter, allowing the identity-checked SYS fallback.
+pub fn read_vbios_image_for_adapter(
+    location: Option<&str>,
+    vendor: u16,
+    device: u16,
+    query: Query<'_>,
+) -> Result<Vec<u8>> {
+    read_with_identity(location, Some((vendor, device)), query)
+}
+
+fn read_with_identity(location: Option<&str>, identity: Option<(u16, u16)>, query: Query<'_>) -> Result<Vec<u8>> {
     let api = NvApi::new(query);
     api.initialize()?;
-    let image = api.find(location).and_then(|handle| api.image(handle));
+    let image = api
+        .find_with_identity(location, identity)
+        .and_then(|handle| api.image(handle));
     api.unload();
     image
 }
@@ -458,6 +601,11 @@ mod tests {
     #[derive(Default)]
     struct Fake {
         gpus: Vec<Gpu>,
+        standard_indices: Option<Vec<usize>>,
+        sys_indices: Vec<usize>,
+        sys_version: Option<u32>,
+        sys_count: Option<u32>,
+        pci_ids: HashMap<usize, u32>,
         missing: Vec<&'static str>,
         status: HashMap<&'static str, i32>,
         handle_status: HashMap<(&'static str, usize), i32>,
@@ -533,14 +681,75 @@ mod tests {
 
     extern "C" fn enum_gpus(handles: *mut *mut c_void, count: *mut u32) -> i32 {
         guard(|| {
-            let gpus = with(|fake| fake.gpus.len());
-            for index in 0..gpus {
+            let indices = with(|fake| {
+                fake.standard_indices
+                    .clone()
+                    .unwrap_or_else(|| (0..fake.gpus.len()).collect())
+            });
+            for (position, &index) in indices.iter().enumerate().take(MAX_PHYSICAL_GPUS) {
                 // SAFETY: the caller's array has MAX_PHYSICAL_GPUS entries; the tests have fewer GPUs.
-                unsafe { handles.add(index).write(handle_of(index)) };
+                unsafe { handles.add(position).write(handle_of(index)) };
             }
             // SAFETY: count is the caller's u32.
-            unsafe { count.write(gpus as u32) };
+            unsafe { count.write(indices.len() as u32) };
             enter("EnumPhysicalGPUs")
+        })
+    }
+
+    extern "C" fn sys_enum_gpus(list: *mut PhysicalGpus) -> i32 {
+        guard(|| {
+            let status = enter("SYS_GetPhysicalGPUs");
+            if status != OK {
+                return status;
+            }
+            // SAFETY: the caller passes a writable NV_PHYSICAL_GPUS_V1.
+            let list = unsafe { &mut *list };
+            if list.version != PHYSICAL_GPUS_VERSION {
+                return -9;
+            }
+            with(|fake| {
+                list.version = fake.sys_version.unwrap_or(PHYSICAL_GPUS_VERSION);
+                list.count = fake.sys_count.unwrap_or(fake.sys_indices.len() as u32);
+                for (position, &index) in fake.sys_indices.iter().enumerate().take(MAX_PHYSICAL_GPUS) {
+                    list.data[position].handle = if index == usize::MAX {
+                        ptr::null_mut()
+                    } else {
+                        handle_of(index)
+                    };
+                }
+            });
+            OK
+        })
+    }
+
+    extern "C" fn pci_identifiers(
+        handle: *mut c_void,
+        id: *mut u32,
+        subsystem: *mut u32,
+        revision: *mut u32,
+        ext: *mut u32,
+    ) -> i32 {
+        guard(|| {
+            let status = enter("GPU_GetPCIIdentifiers");
+            if status != OK {
+                return status;
+            }
+            let Some(value) = with(|fake| {
+                handle
+                    .addr()
+                    .checked_sub(0x1000)
+                    .and_then(|i| fake.pci_ids.get(&i).copied())
+            }) else {
+                return -101;
+            };
+            // SAFETY: each output is a writable u32 from the caller.
+            unsafe {
+                id.write(value);
+                subsystem.write(0);
+                revision.write(0);
+                ext.write(value >> 16);
+            }
+            OK
         })
     }
 
@@ -595,7 +804,7 @@ mod tests {
 
     /// The fake query; the casts through Proto<F> check each fake's signature against F's prototype.
     fn fake_query() -> Query<'static> {
-        let table: [(u32, *const c_void); 7] = [
+        let table: [(u32, *const c_void); 9] = [
             (Initialize::ID, initialize as Proto<Initialize> as *const c_void),
             (Unload::ID, unload as Proto<Unload> as *const c_void),
             (
@@ -606,8 +815,16 @@ mod tests {
                 EnumPhysicalGpus::ID,
                 enum_gpus as Proto<EnumPhysicalGpus> as *const c_void,
             ),
+            (
+                SysGetPhysicalGpus::ID,
+                sys_enum_gpus as Proto<SysGetPhysicalGpus> as *const c_void,
+            ),
             (GetBusId::ID, bus_id as Proto<GetBusId> as *const c_void),
             (GetBusSlotId::ID, slot_id as Proto<GetBusSlotId> as *const c_void),
+            (
+                GetPciIdentifiers::ID,
+                pci_identifiers as Proto<GetPciIdentifiers> as *const c_void,
+            ),
             (GetVbiosImage::ID, vbios_image as Proto<GetVbiosImage> as *const c_void),
         ];
         let query = move |id: u32| {
@@ -657,11 +874,156 @@ mod tests {
                 ("Unload", 0xD22BDD7E),
                 ("GetErrorMessage", 0x6C2D048C),
                 ("EnumPhysicalGPUs", 0xE5AC921F),
+                ("SYS_GetPhysicalGPUs", 0xD3B24D2D),
                 ("GPU_GetBusId", 0x1BE0B8E5),
                 ("GPU_GetBusSlotId", 0x2A0A350F),
+                ("GPU_GetPCIIdentifiers", 0x2DDFB66E),
                 ("GPU_GetVbiosImage", 0xFC13EE11),
             ]
         );
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    fn setup_headless() {
+        install(&[(0x5c, 0, b"display"), (0xaf, 0, b"compute")]);
+        with(|fake| {
+            fake.standard_indices = Some(vec![0]);
+            fake.sys_indices = vec![0, 1];
+            fake.pci_ids = [(0, 0x220310de), (1, 0x1e7810de)].into();
+        });
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    fn read_headless() -> Result<Vec<u8>> {
+        read_vbios_image_for_adapter(Some("af:00.0"), 0x10de, 0x1e78, fake_query())
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    fn assert_no_read() {
+        assert!(read_headless().is_err());
+        assert!(!calls().contains(&"GPU_GetVbiosImage"));
+        assert_eq!(calls().last(), Some(&"Unload"));
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn sys_fallback_preserves_standard_path_and_checks_pci_identity() {
+        setup_headless();
+        assert_eq!(
+            read_vbios_image_for_adapter(Some("5c:00.0"), 0x10de, 0x2203, fake_query()).unwrap(),
+            b"display"
+        );
+        assert!(!calls().contains(&"SYS_GetPhysicalGPUs"));
+        assert!(!calls().contains(&"GPU_GetPCIIdentifiers"));
+        assert_eq!(read_headless().unwrap(), b"compute");
+        assert!(calls().contains(&"SYS_GetPhysicalGPUs"));
+        assert!(calls().contains(&"GPU_GetPCIIdentifiers"));
+        assert_eq!(calls().last(), Some(&"Unload"));
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn sys_fallback_handles_no_standard_gpus() {
+        setup_headless();
+        with(|fake| fake.standard_indices = Some(vec![]));
+        assert_eq!(read_headless().unwrap(), b"compute");
+        setup_headless();
+        with(|fake| fake.status.insert("EnumPhysicalGPUs", -6));
+        assert_eq!(read_headless().unwrap(), b"compute");
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn sys_fallback_rejects_mismatched_vendor_or_device() {
+        for id in [0x220310de, 0x1e781234, 0] {
+            setup_headless();
+            with(|fake| fake.pci_ids.insert(1, id));
+            assert_no_read();
+        }
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn sys_fallback_rejects_bad_structure_and_null_handles() {
+        setup_headless();
+        with(|fake| fake.sys_version = Some(0x00020820));
+        assert_no_read();
+        setup_headless();
+        with(|fake| fake.sys_version = Some(0x00010800));
+        assert_no_read();
+        setup_headless();
+        with(|fake| fake.sys_count = Some(65));
+        assert_no_read();
+        setup_headless();
+        with(|fake| fake.sys_indices = vec![0, 1, usize::MAX]);
+        assert_no_read();
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn sys_fallback_rejects_no_match_or_ambiguous_location() {
+        setup_headless();
+        with(|fake| fake.sys_indices = vec![0]);
+        assert_no_read();
+        setup_headless();
+        with(|fake| {
+            fake.gpus.push((0xaf, 0, b"other".to_vec()));
+            fake.sys_indices = vec![0, 1, 2];
+        });
+        assert_no_read();
+        assert!(!calls().contains(&"GPU_GetPCIIdentifiers"));
+        setup_headless();
+        with(|fake| fake.sys_indices = vec![0, 1, 1]);
+        assert_no_read();
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn sys_fallback_does_not_resolve_ambiguous_standard_or_other_enumeration_error() {
+        setup_headless();
+        with(|fake| {
+            fake.gpus.push((0xaf, 0, b"other".to_vec()));
+            fake.standard_indices = Some(vec![0, 1, 2]);
+        });
+        assert_no_read();
+        assert!(!calls().contains(&"SYS_GetPhysicalGPUs"));
+        setup_headless();
+        with(|fake| fake.status.insert("EnumPhysicalGPUs", -1));
+        assert_no_read();
+        assert!(!calls().contains(&"SYS_GetPhysicalGPUs"));
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn sys_fallback_fails_closed_when_functions_are_missing_or_fail() {
+        for function in ["SYS_GetPhysicalGPUs", "GPU_GetPCIIdentifiers"] {
+            setup_headless();
+            with(|fake| fake.missing.push(function));
+            assert_no_read();
+            setup_headless();
+            with(|fake| fake.status.insert(function, -3));
+            assert_no_read();
+        }
+        setup_headless();
+        with(|fake| fake.handle_status.insert(("GPU_GetBusId", 0x1001), -101));
+        assert_no_read();
+        setup_headless();
+        with(|fake| fake.handle_status.insert(("GPU_GetBusSlotId", 0x1001), -101));
+        assert_no_read();
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn sys_fallback_requires_a_valid_function_zero_location_and_an_identity() {
+        for location in ["af:00.1", "af:00", "af:00.0x", "af:20.0", "af: 0.0"] {
+            setup_headless();
+            assert!(read_vbios_image_for_adapter(Some(location), 0x10de, 0x1e78, fake_query()).is_err());
+            assert!(!calls().contains(&"SYS_GetPhysicalGPUs"));
+            assert!(!calls().contains(&"GPU_GetVbiosImage"));
+        }
+        setup_headless();
+        assert!(read(Some("af:00.0")).is_err());
+        assert!(!calls().contains(&"SYS_GetPhysicalGPUs"));
     }
 
     #[test]

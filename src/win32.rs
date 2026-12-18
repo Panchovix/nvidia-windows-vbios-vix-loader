@@ -407,7 +407,12 @@ impl Platform for Win32Platform {
     }
 
     fn vbios_image(&self, adapter: &Adapter) -> Result<Vec<u8>> {
-        nvapi::read_vbios_image(adapter.location.as_deref(), nvapi::Query::system32()?)
+        nvapi::read_vbios_image_for_adapter(
+            adapter.location.as_deref(),
+            adapter.vendor,
+            adapter.device,
+            nvapi::Query::system32()?,
+        )
     }
 }
 

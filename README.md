@@ -104,7 +104,8 @@ default `0x12`), was tested with driver 621.01 on an RTX 4090, an RTX 5070 and a
 display): after a Windows restart, Verify confirmed the override on all three, and the edited power limits
 (raised maximums and lowered minimums) applied and held under load. On the A2000, Apple Music opened and ran
 without a driver reset. It has since worked on Turing, Ampere, Ada and Blackwell GPUs, desktops and laptops alike
-(an RTX 2070 Laptop GPU among them). RTX 40 (Ada) laptop GPUs need an `ada-relocated-v2` payload from Vix Editor 0.1.52
+(an RTX 2070 Laptop GPU among them), and on a Quadro RTX 8000 in MCDM mode (Windows Server 2025, driver 621.47),
+which 0.5.1 can verify. RTX 40 (Ada) laptop GPUs need an `ada-relocated-v2` payload from Vix Editor 0.1.52
 or newer, which puts the tables above the 512 KiB limit into the unused FWSEC_DBG firmware slot; one RTX 4070 Laptop GPU
 loaded such a payload through another override tool in GSP firmware mode, and this loader has not loaded one yet,
 in either mode (experimental). Drivers other than
@@ -233,6 +234,11 @@ NvAPI returns at most 1,024,000 bytes, so a longer override is compared on those
 says that the first 1,024,000 bytes match, not that it was verified byte by byte. Verify needs a driver whose
 NvAPI has `NvAPI_GPU_GetVbiosImage` (617.42 and 621.01 have it); with an older one the error says so. It does not
 work inside a virtual machine with a paravirtualized GPU (GPU-P).
+
+GPUs in MCDM or TCC mode (compute only, such as a Quadro or RTX PRO without a display) are not listed by
+`NvAPI_EnumPhysicalGPUs`. Since 0.5.1 Verify then finds them through `NvAPI_SYS_GetPhysicalGPUs` (drivers R530 and
+newer), and reads the image only when exactly one GPU sits at that PCI bus and slot and its PCI IDs match the
+adapter Windows lists. Contributed by BlackKawa0808.
 
 ## If the GPU does not start
 

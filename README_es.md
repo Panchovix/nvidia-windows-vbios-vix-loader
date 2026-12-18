@@ -109,7 +109,8 @@ El modo predeterminado del driver, el estado que dejan la 0.4.0 y las más nueva
 confirmó el reemplazo en las tres, y los límites de potencia editados (máximos más altos y mínimos más bajos)
 se aplicaron y se mantuvieron bajo carga. En la A2000, Apple Music se abrió y funcionó sin que el driver se
 reiniciara. Desde entonces funcionó en GPUs Turing, Ampere, Ada y Blackwell, tanto de escritorio como portátiles
-(entre ellas una RTX 2070 Laptop GPU). Las RTX 40 (Ada) de portátil necesitan un payload `ada-relocated-v2` de Vix
+(entre ellas una RTX 2070 Laptop GPU), y en una Quadro RTX 8000 en modo MCDM (Windows Server 2025, driver 621.47),
+que la 0.5.1 puede verificar. Las RTX 40 (Ada) de portátil necesitan un payload `ada-relocated-v2` de Vix
 Editor 0.1.52 o superior, que pone las tablas que pasan el límite de 512 KiB en el espacio libre del firmware FWSEC_DBG; una
 RTX 4070 Laptop GPU cargó un payload así con otra herramienta de override en modo de firmware GSP, y este loader
 todavía no ha cargado uno, en ninguno de los dos modos (experimental). Los drivers distintos
@@ -245,6 +246,11 @@ NvAPI entrega como máximo 1.024.000 bytes, así que un reemplazo más grande se
 resultado dice entonces que coinciden los primeros 1.024.000 bytes, no que se verificó byte a byte. Verificar
 necesita un driver cuya NvAPI tenga `NvAPI_GPU_GetVbiosImage` (617.42 y 621.01 la tienen); con uno más antiguo, el
 error lo indica. No funciona dentro de una máquina virtual con una GPU paravirtualizada (GPU-P).
+
+Las GPUs en modo MCDM o TCC (solo cómputo, como una Quadro o RTX PRO sin pantalla) no aparecen en
+`NvAPI_EnumPhysicalGPUs`. Desde la 0.5.1, Verificar las busca entonces con `NvAPI_SYS_GetPhysicalGPUs` (drivers
+R530 o superiores), y lee la imagen solo si hay exactamente una GPU en ese bus y slot PCI y sus IDs PCI coinciden
+con el adaptador que lista Windows. Aporte de BlackKawa0808.
 
 ## Si la GPU no arranca
 

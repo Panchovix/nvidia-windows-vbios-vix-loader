@@ -582,7 +582,7 @@ fn verify_errors_and_options() {
     assert_eq!((code, out.as_str()), (2, ""));
 }
 
-/// Help, version and usage errors as Python 3.12's argparse printed them for cli.py (with version 0.5.0).
+/// Help, version and usage errors as Python 3.12's argparse printed them for cli.py (with version 0.5.1).
 #[rustfmt::skip]
 const HELP: [(&[&str], i128, i32, &str, &str); 5] = [
     (
@@ -654,7 +654,7 @@ options:
         0,
         r#"vbios-
 loader
-0.5.0
+0.5.1
 "#,
         r#""#,
     ),
@@ -823,7 +823,7 @@ fn argparse_accepts_abbreviations_values_and_negative_numbers() {
     assert_eq!(run_cli(&["load", "--gpu", "x", "-h"], &fake).0, 2);
     assert_eq!(
         run_cli(&["--version", "bogus"], &fake),
-        (0, "vbios-loader 0.5.0\n".into(), String::new())
+        (0, "vbios-loader 0.5.1\n".into(), String::new())
     );
 }
 
